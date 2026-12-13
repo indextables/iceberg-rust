@@ -22,7 +22,7 @@ use std::sync::Arc;
 use iceberg::{Error, ErrorKind, Result};
 use reqwest::header::{HeaderMap, LOCATION};
 use reqwest::redirect::Policy;
-use reqwest::{Client, IntoUrl, Method, Request, RequestBuilder, StatusCode};
+use reqwest::{Client, IntoUrl, Method, Request, RequestBuilder, StatusCode as HttpStatus};
 use serde::de::DeserializeOwned;
 
 use crate::RestCatalogConfig;
@@ -52,13 +52,13 @@ pub(crate) fn client_without_mutation_redirects() -> Client {
 /// The response to a mutation whose redirect was stopped.
 #[derive(Debug)]
 pub struct MutationRedirect {
-    status: StatusCode,
+    status: HttpStatus,
     location: Option<String>,
 }
 
 impl MutationRedirect {
     /// The status of the redirect response.
-    pub fn status(&self) -> StatusCode {
+    pub fn status(&self) -> HttpStatus {
         self.status
     }
 
@@ -416,8 +416,6 @@ mod tests {
     use std::error::Error as _;
     use std::sync::Mutex;
 
-    use mockito::Server;
-
     use super::*;
 
     #[derive(Default)]
@@ -434,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn mutation_redirects_stop_and_read_redirects_follow() {
-        let mut server = Server::new_async().await;
+        let mut server = mockito::Server::new_async().await;
         let target = "/target";
         let read = server
             .mock("GET", "/read")
@@ -468,7 +466,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), HttpStatus::OK);
 
         let mut expected = vec![(Method::GET, "/read".to_string(), RequestKind::LoadTable)];
         for (path, kind) in [
@@ -498,7 +496,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 (redirect.status(), redirect.location()),
-                (StatusCode::TEMPORARY_REDIRECT, Some(target))
+                (HttpStatus::TEMPORARY_REDIRECT, Some(target))
             );
             expected.push((Method::POST, path.to_string(), kind));
             request.assert_async().await;
