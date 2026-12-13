@@ -868,7 +868,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_prepared_commit_sends_the_staged_updates() {
-        let table = make_v2_minimal_table();
+        // `TableCommit::apply` derives the next metadata location from the
+        // base's, so the base needs a well-formed metadata file name.
+        let table = make_v2_minimal_table().with_metadata_location(
+            "s3://bucket/test/location/metadata/00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+                .to_string(),
+        );
         let prepared = fast_append_transaction(&table).prepare().await.unwrap();
         let staged_snapshot_id = prepared
             .staged_table()
