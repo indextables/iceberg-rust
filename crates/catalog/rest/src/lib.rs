@@ -93,9 +93,9 @@
 mod auth;
 mod catalog;
 mod client;
-pub use client::HttpClient;
+pub use client::{HttpClient, MutationRedirect};
 mod request;
-pub use request::{HttpRequest, HttpRequestBody};
+pub use request::{HttpRequest, HttpRequestBody, RequestDispatchObserver, RequestKind};
 mod response;
 pub use response::{HttpResponse, ResponseInspector};
 mod endpoint;

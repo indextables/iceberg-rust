@@ -23,6 +23,43 @@ use iceberg::Result;
 use reqwest::Url;
 use reqwest::{Request, RequestBuilder};
 
+/// The REST operation associated with a request handed to the HTTP client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestKind {
+    /// Catalog configuration.
+    Config,
+    /// Authentication token exchange.
+    Token,
+    /// Load a table.
+    LoadTable,
+    /// Create a table.
+    CreateTable,
+    /// Commit table updates.
+    CommitTable,
+    /// Create, update, or drop a namespace.
+    NamespaceMutation,
+    /// Rename, register, or drop a table.
+    TableMutation,
+    /// Other catalog operations.
+    Other,
+}
+
+impl RequestKind {
+    pub(crate) fn is_mutation(self) -> bool {
+        matches!(
+            self,
+            Self::CreateTable | Self::CommitTable | Self::NamespaceMutation | Self::TableMutation
+        )
+    }
+}
+
+/// Observes authenticated REST requests immediately before HTTP handoff.
+pub trait RequestDispatchObserver: Send + Sync {
+    /// Observes one handoff with the request method, URL path, and operation.
+    fn on_dispatch(&self, method: &Method, path: &str, kind: RequestKind);
+}
+
 /// An outgoing REST request being authenticated by an
 /// [`AuthSession`](crate::AuthSession).
 ///

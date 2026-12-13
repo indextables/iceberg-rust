@@ -20,15 +20,80 @@ use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use iceberg::{Error, ErrorKind, Result};
-use reqwest::header::HeaderMap;
-use reqwest::{Client, IntoUrl, Method, RequestBuilder};
+use reqwest::header::{HeaderMap, LOCATION};
+use reqwest::redirect::Policy;
+use reqwest::{Client, IntoUrl, Method, Request, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 
 use crate::RestCatalogConfig;
 use crate::auth::AuthSession;
-use crate::request::HttpRequest;
+use crate::request::{HttpRequest, RequestDispatchObserver, RequestKind};
 use crate::response::{HttpResponse, ResponseInspector};
 use crate::types::ErrorResponse;
+
+tokio::task_local! {
+    static STOP_MUTATION_REDIRECTS: ();
+}
+
+pub(crate) fn client_without_mutation_redirects() -> Client {
+    let default = Policy::default();
+    Client::builder()
+        .redirect(Policy::custom(move |attempt| {
+            if STOP_MUTATION_REDIRECTS.try_with(|()| ()).is_ok() {
+                attempt.stop()
+            } else {
+                default.redirect(attempt)
+            }
+        }))
+        .build()
+        .expect("failed to initialize default HTTP client")
+}
+
+/// The response to a mutation whose redirect was stopped.
+#[derive(Debug)]
+pub struct MutationRedirect {
+    status: StatusCode,
+    location: Option<String>,
+}
+
+impl MutationRedirect {
+    /// The status of the redirect response.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The bounded diagnostic for the Location header, when present.
+    pub fn location(&self) -> Option<&str> {
+        self.location.as_deref()
+    }
+}
+
+impl std::fmt::Display for MutationRedirect {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "REST mutation returned redirect {}", self.status)?;
+        if let Some(location) = &self.location {
+            write!(f, " with Location {location}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for MutationRedirect {}
+
+fn location_diagnostic(bytes: &[u8]) -> String {
+    const MAX_BYTES: usize = 256;
+    let prefix = &bytes[..bytes.len().min(MAX_BYTES)];
+    let prefix = match std::str::from_utf8(prefix) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&prefix[..error.valid_up_to()])
+            .expect("valid_up_to identifies a valid UTF-8 prefix"),
+    };
+    if prefix.len() == bytes.len() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}… ({} bytes)", bytes.len())
+    }
+}
 
 /// The catalog's HTTP client, handed to an [`AuthManager`] so its own
 /// requests share the catalog's connection pool and configuration.
@@ -47,6 +112,8 @@ pub struct HttpClient {
     response_max_bytes: Option<u64>,
     /// Inspects each buffered response before it is decoded.
     response_inspector: Option<Arc<dyn ResponseInspector>>,
+    dispatch_observer: Option<Arc<dyn RequestDispatchObserver>>,
+    stop_mutation_redirects: bool,
 }
 
 impl Debug for HttpClient {
@@ -92,10 +159,8 @@ impl HttpClient {
             reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
 
-        let request = request.into_inner();
-        let (method, url) = (request.method().clone(), request.url().clone());
-        let response = self.client.execute(request).await?;
-        self.read(&method, &url, response).await
+        self.dispatch(request.into_inner(), RequestKind::Token)
+            .await
     }
 
     /// Buffers `response` to a `method` request for `url` under the response
@@ -121,6 +186,8 @@ impl HttpClient {
             disable_header_redaction: cfg.disable_header_redaction(),
             response_max_bytes: cfg.response_max_bytes()?,
             response_inspector: cfg.response_inspector(),
+            dispatch_observer: cfg.dispatch_observer(),
+            stop_mutation_redirects: cfg.stop_mutation_redirects(),
         })
     }
 
@@ -147,6 +214,8 @@ impl HttpClient {
             },
             // Set by the caller only, never by the server's configuration.
             response_inspector: self.response_inspector,
+            dispatch_observer: self.dispatch_observer,
+            stop_mutation_redirects: self.stop_mutation_redirects,
         })
     }
 
@@ -185,6 +254,7 @@ impl HttpClient {
         &self,
         auth_session: &dyn AuthSession,
         mut request: HttpRequest,
+        kind: RequestKind,
     ) -> Result<HttpResponse> {
         // Authenticate first, then apply extra headers, so a configured
         // `header.authorization` keeps overriding a token (unchanged behavior).
@@ -192,8 +262,35 @@ impl HttpClient {
 
         let mut request = request.into_inner();
         request.headers_mut().extend(self.extra_headers.clone());
+        self.dispatch(request, kind).await
+    }
+
+    async fn dispatch(&self, request: Request, kind: RequestKind) -> Result<HttpResponse> {
         let (method, url) = (request.method().clone(), request.url().clone());
-        let response = self.client.execute(request).await?;
+        let stop_redirects = self.stop_mutation_redirects && kind.is_mutation();
+        if let Some(observer) = &self.dispatch_observer {
+            observer.on_dispatch(&method, url.path(), kind);
+        }
+        let request = self.client.execute(request);
+        let response = if stop_redirects {
+            // Per-request policy on the shared client keeps reads and mutations in one pool.
+            STOP_MUTATION_REDIRECTS.scope((), request).await?
+        } else {
+            request.await?
+        };
+        if stop_redirects && response.status().is_redirection() {
+            let redirect = MutationRedirect {
+                status: response.status(),
+                location: response
+                    .headers()
+                    .get(LOCATION)
+                    .map(|value| location_diagnostic(value.as_bytes())),
+            };
+            return Err(
+                Error::new(ErrorKind::Unexpected, "REST mutation redirect stopped")
+                    .with_source(redirect),
+            );
+        }
         self.read(&method, &url, response).await
     }
 
@@ -316,7 +413,114 @@ pub(crate) fn unexpected_catalog_error(
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+    use std::sync::Mutex;
+
+    use mockito::Server;
+
     use super::*;
+
+    #[derive(Default)]
+    struct Dispatches(Mutex<Vec<(Method, String, RequestKind)>>);
+
+    impl RequestDispatchObserver for Dispatches {
+        fn on_dispatch(&self, method: &Method, path: &str, kind: RequestKind) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((method.clone(), path.to_owned(), kind));
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_redirects_stop_and_read_redirects_follow() {
+        let mut server = Server::new_async().await;
+        let target = "/target";
+        let read = server
+            .mock("GET", "/read")
+            .with_status(307)
+            .with_header("Location", target)
+            .create_async()
+            .await;
+        let read_target = server
+            .mock("GET", target)
+            .with_status(200)
+            .create_async()
+            .await;
+        let mutation_target = server.mock("POST", target).expect(0).create_async().await;
+
+        let dispatches = Arc::new(Dispatches::default());
+        let config = RestCatalogConfig::builder()
+            .uri(server.url())
+            .stop_mutation_redirects(true)
+            .dispatch_observer(Some(
+                Arc::clone(&dispatches) as Arc<dyn RequestDispatchObserver>
+            ))
+            .build();
+        let client = HttpClient::new(&config).unwrap();
+        let response = client
+            .dispatch(
+                client
+                    .request(Method::GET, format!("{}/read", server.url()))
+                    .build()
+                    .unwrap(),
+                RequestKind::LoadTable,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut expected = vec![(Method::GET, "/read".to_string(), RequestKind::LoadTable)];
+        for (path, kind) in [
+            ("/create", RequestKind::CreateTable),
+            ("/commit", RequestKind::CommitTable),
+            ("/namespace", RequestKind::NamespaceMutation),
+        ] {
+            let request = server
+                .mock("POST", path)
+                .with_status(307)
+                .with_header("Location", target)
+                .create_async()
+                .await;
+            let error = client
+                .dispatch(
+                    client
+                        .request(Method::POST, format!("{}{path}", server.url()))
+                        .build()
+                        .unwrap(),
+                    kind,
+                )
+                .await
+                .unwrap_err();
+            let redirect = error
+                .source()
+                .and_then(|source| source.downcast_ref::<MutationRedirect>())
+                .unwrap();
+            assert_eq!(
+                (redirect.status(), redirect.location()),
+                (StatusCode::TEMPORARY_REDIRECT, Some(target))
+            );
+            expected.push((Method::POST, path.to_string(), kind));
+            request.assert_async().await;
+        }
+        assert_eq!(*dispatches.0.lock().unwrap(), expected);
+        read.assert_async().await;
+        read_target.assert_async().await;
+        mutation_target.assert_async().await;
+    }
+
+    #[test]
+    fn redirect_location_is_bounded_at_a_utf8_boundary() {
+        let full = "x".repeat(254) + "é";
+        assert_eq!(location_diagnostic(full.as_bytes()), full);
+
+        let prefix = "x".repeat(255);
+        let long = prefix.clone() + "éy";
+        assert_eq!(
+            location_diagnostic(long.as_bytes()),
+            prefix + "… (258 bytes)"
+        );
+    }
 
     #[test]
     fn test_update_with_never_raises_the_response_limit() {

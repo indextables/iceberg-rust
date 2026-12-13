@@ -48,11 +48,11 @@ use crate::auth::{
     AUTH_TYPE_NONE, AUTH_TYPE_OAUTH2, AuthManager, AuthSession, NoopAuthManager, OAuth2Manager,
 };
 use crate::client::{
-    HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
-    is_catalog_conflict, unexpected_catalog_error,
+    HttpClient, client_without_mutation_redirects, deserialize_catalog_response,
+    deserialize_unexpected_catalog_error, is_catalog_conflict, unexpected_catalog_error,
 };
 use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS};
-use crate::request::HttpRequest;
+use crate::request::{HttpRequest, RequestDispatchObserver, RequestKind};
 use crate::response::{HttpResponse, ResponseInspector};
 use crate::types::{
     CatalogConfig, CommitTableRequest, CommitTableResponse, CreateNamespaceRequest,
@@ -173,6 +173,18 @@ impl RestCatalogBuilder {
         self
     }
 
+    /// Observes each HTTP handoff; see [`RestSessionCatalogBuilder::with_dispatch_observer`].
+    pub fn with_dispatch_observer(mut self, observer: Arc<dyn RequestDispatchObserver>) -> Self {
+        self.inner = self.inner.with_dispatch_observer(observer);
+        self
+    }
+
+    /// Disables mutation redirects; see [`RestSessionCatalogBuilder::without_mutation_redirects`].
+    pub fn without_mutation_redirects(mut self) -> Self {
+        self.inner = self.inner.without_mutation_redirects();
+        self
+    }
+
     /// Binds the session context forwarded with every catalog operation.
     ///
     /// If this is not called, [`load`](CatalogBuilder::load) creates a fresh
@@ -213,6 +225,12 @@ pub(crate) struct RestCatalogConfig {
     /// Inspects each buffered response before it is decoded.
     #[builder(default)]
     response_inspector: Option<Arc<dyn ResponseInspector>>,
+
+    #[builder(default)]
+    dispatch_observer: Option<Arc<dyn RequestDispatchObserver>>,
+
+    #[builder(default)]
+    stop_mutation_redirects: bool,
 
     /// Lazily-created default HTTP client, shared through clones of this
     /// config so OAuth and catalog traffic reuse one connection pool
@@ -336,9 +354,14 @@ impl RestCatalogConfig {
     /// is shared across every user of this config (and its clones), so token
     /// and catalog requests keep sharing one connection pool.
     pub(crate) fn client(&self) -> Client {
-        self.client
-            .clone()
-            .unwrap_or_else(|| self.default_client.get_or_init(Client::default).clone())
+        self.client.clone().unwrap_or_else(|| {
+            let build_client = if self.stop_mutation_redirects {
+                client_without_mutation_redirects
+            } else {
+                Client::default
+            };
+            self.default_client.get_or_init(build_client).clone()
+        })
     }
 
     /// Get the token from the config.
@@ -367,6 +390,14 @@ impl RestCatalogConfig {
     /// The inspector each buffered response is handed to, if any.
     pub(crate) fn response_inspector(&self) -> Option<Arc<dyn ResponseInspector>> {
         self.response_inspector.clone()
+    }
+
+    pub(crate) fn dispatch_observer(&self) -> Option<Arc<dyn RequestDispatchObserver>> {
+        self.dispatch_observer.clone()
+    }
+
+    pub(crate) fn stop_mutation_redirects(&self) -> bool {
+        self.stop_mutation_redirects
     }
 
     /// The most bytes a response body may hold (`rest.response-max-bytes`), if set.
@@ -645,13 +676,14 @@ impl RestCatalogClient {
         &self,
         context: &SessionContext,
         request: HttpRequest,
+        kind: RequestKind,
     ) -> Result<HttpResponse> {
         let session = self
             .auth_manager
             .contextual_session(context, Arc::clone(&self.catalog_session))
             .await?;
         self.http_client
-            .query_catalog(session.as_ref(), request)
+            .query_catalog(session.as_ref(), request, kind)
             .await
     }
 
@@ -690,7 +722,9 @@ impl RestCatalogClient {
 
         let request = HttpRequest::build(request_builder)?;
 
-        let http_response = http_client.query_catalog(auth_session, request).await?;
+        let http_response = http_client
+            .query_catalog(auth_session, request, RequestKind::Config)
+            .await?;
 
         match http_response.status() {
             StatusCode::OK => deserialize_catalog_response(http_response),
@@ -914,7 +948,9 @@ impl RestSessionCatalog {
 
         let request = HttpRequest::build(request_builder)?;
         client.invalidate_table(context, table);
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::TableMutation)
+            .await?;
 
         match http_response.status() {
             StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
@@ -1007,7 +1043,9 @@ impl RestSessionCatalog {
         url: String,
     ) -> Result<bool> {
         let request = HttpRequest::build(client.http_client.request(Method::HEAD, url))?;
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::Other)
+            .await?;
 
         match http_response.status() {
             StatusCode::NO_CONTENT | StatusCode::OK => Ok(true),
@@ -1098,7 +1136,7 @@ impl SessionCatalog for RestSessionCatalog {
             }
 
             let http_response = client
-                .query_catalog(context, HttpRequest::build(request)?)
+                .query_catalog(context, HttpRequest::build(request)?, RequestKind::Other)
                 .await?;
 
             match http_response.status() {
@@ -1149,7 +1187,9 @@ impl SessionCatalog for RestSessionCatalog {
                 }),
         )?;
 
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::NamespaceMutation)
+            .await?;
 
         match http_response.status() {
             StatusCode::OK => {
@@ -1180,7 +1220,9 @@ impl SessionCatalog for RestSessionCatalog {
                 .request(Method::GET, client.config.namespace_endpoint(namespace)),
         )?;
 
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::Other)
+            .await?;
 
         match http_response.status() {
             StatusCode::OK => {
@@ -1245,7 +1287,9 @@ impl SessionCatalog for RestSessionCatalog {
                 .request(Method::DELETE, client.config.namespace_endpoint(namespace)),
         )?;
 
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::NamespaceMutation)
+            .await?;
 
         match http_response.status() {
             StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
@@ -1283,7 +1327,7 @@ impl SessionCatalog for RestSessionCatalog {
             }
 
             let http_response = client
-                .query_catalog(context, HttpRequest::build(request)?)
+                .query_catalog(context, HttpRequest::build(request)?, RequestKind::Other)
                 .await?;
 
             match http_response.status() {
@@ -1347,7 +1391,9 @@ impl SessionCatalog for RestSessionCatalog {
                 }),
         )?;
 
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::CreateTable)
+            .await?;
 
         let response = match http_response.status() {
             StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
@@ -1438,7 +1484,9 @@ impl SessionCatalog for RestSessionCatalog {
         }
         let request = HttpRequest::build(request_builder)?;
 
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::LoadTable)
+            .await?;
 
         let (response, etag) = match http_response.status() {
             StatusCode::OK => {
@@ -1573,7 +1621,9 @@ impl SessionCatalog for RestSessionCatalog {
         )?;
 
         client.invalidate_table(context, src);
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::TableMutation)
+            .await?;
 
         match http_response.status() {
             StatusCode::NO_CONTENT | StatusCode::OK => Ok(()),
@@ -1617,7 +1667,9 @@ impl SessionCatalog for RestSessionCatalog {
         )?;
 
         client.invalidate_table(context, table_ident);
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::TableMutation)
+            .await?;
 
         let response: LoadTableResult = match http_response.status() {
             StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
@@ -1694,7 +1746,9 @@ impl SessionCatalog for RestSessionCatalog {
         )?;
 
         client.invalidate_table(context, commit.identifier());
-        let http_response = client.query_catalog(context, request).await?;
+        let http_response = client
+            .query_catalog(context, request, RequestKind::CommitTable)
+            .await?;
 
         let response: CommitTableResponse = match http_response.status() {
             StatusCode::OK => deserialize_catalog_response(http_response)?,
@@ -1784,6 +1838,8 @@ impl Default for RestSessionCatalogBuilder {
                 props: HashMap::new(),
                 client: None,
                 response_inspector: None,
+                dispatch_observer: None,
+                stop_mutation_redirects: false,
                 default_client: Arc::new(OnceLock::new()),
             },
             auth_manager: None,
@@ -1821,6 +1877,21 @@ impl RestSessionCatalogBuilder {
     /// `inspector`; see [`ResponseInspector`].
     pub fn with_response_inspector(mut self, inspector: Arc<dyn ResponseInspector>) -> Self {
         self.config.response_inspector = Some(inspector);
+        self
+    }
+
+    /// Observes each HTTP handoff, including token and configuration requests.
+    pub fn with_dispatch_observer(mut self, observer: Arc<dyn RequestDispatchObserver>) -> Self {
+        self.config.dispatch_observer = Some(observer);
+        self
+    }
+
+    /// Stops automatic redirects of catalog mutations and returns a typed
+    /// [`crate::MutationRedirect`] as the error source. Reads keep the default policy.
+    ///
+    /// The option requires the catalog's default HTTP client.
+    pub fn without_mutation_redirects(mut self) -> Self {
+        self.config.stop_mutation_redirects = true;
         self
     }
 
@@ -1938,6 +2009,11 @@ impl RestSessionCatalogBuilder {
                 Err(Error::new(
                     ErrorKind::DataInvalid,
                     "Catalog uri is required",
+                ))
+            } else if self.config.stop_mutation_redirects && self.config.client.is_some() {
+                Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "Disabling mutation redirects requires the default HTTP client",
                 ))
             } else {
                 let runtime = self.runtime.unwrap_or_else(Runtime::current);
