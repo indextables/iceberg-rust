@@ -131,6 +131,41 @@ pub(crate) struct GlueCatalogProperties {
 
 struct GlueClient(aws_sdk_glue::Client);
 
+/// A configuration override that sends a write request once, with the SDK's
+/// retries off: a resent `CreateTable` or `UpdateTable` whose first attempt
+/// took effect would fail on its own result, so the caller decides whether
+/// to try again.
+fn single_attempt() -> aws_sdk_glue::config::Builder {
+    aws_sdk_glue::config::Builder::default()
+        .retry_config(aws_sdk_glue::config::retry::RetryConfig::disabled())
+}
+
+/// Maps a failed `CreateTable` request for `db_name.table_name`; `action`
+/// names the catalog call in the message.
+fn create_table_error<R: Debug + Send + Sync + 'static>(
+    err: aws_sdk_glue::error::SdkError<CreateTableError, R>,
+    db_name: &str,
+    table_name: &str,
+    action: &str,
+) -> Error {
+    let error = err.into_service_error();
+    match error {
+        CreateTableError::EntityNotFoundException(_) => Error::new(
+            ErrorKind::NamespaceNotFound,
+            format!("Database {db_name} does not exist"),
+        ),
+        CreateTableError::AlreadyExistsException(_) => Error::new(
+            ErrorKind::TableAlreadyExists,
+            format!("Table {db_name}.{table_name} already exists"),
+        ),
+        _ => Error::new(
+            ErrorKind::Unexpected,
+            format!("Failed to {action} table {db_name}.{table_name} due to AWS SDK error"),
+        ),
+    }
+    .with_source(anyhow!("aws sdk error: {error:?}"))
+}
+
 /// Glue Catalog
 pub struct GlueCatalog {
     name: String,
@@ -617,7 +652,12 @@ impl Catalog for GlueCatalog {
             .table_input(glue_table);
         let builder = with_catalog_id!(builder, self.properties);
 
-        builder.send().await.map_err(from_aws_sdk_error)?;
+        builder
+            .customize()
+            .config_override(single_attempt())
+            .send()
+            .await
+            .map_err(|e| create_table_error(e, &db_name, &table_name, "create"))?;
 
         let mut builder = Table::builder()
             .file_io(self.file_io())
@@ -833,24 +873,12 @@ impl Catalog for GlueCatalog {
             .table_input(table_input);
         let builder = with_catalog_id!(builder, self.properties);
 
-        builder.send().await.map_err(|e| {
-            let error = e.into_service_error();
-            match error {
-                CreateTableError::EntityNotFoundException(_) => Error::new(
-                    ErrorKind::NamespaceNotFound,
-                    format!("Database {db_name} does not exist"),
-                ),
-                CreateTableError::AlreadyExistsException(_) => Error::new(
-                    ErrorKind::TableAlreadyExists,
-                    format!("Table {table_ident} already exists"),
-                ),
-                _ => Error::new(
-                    ErrorKind::Unexpected,
-                    format!("Failed to register table {table_ident} due to AWS SDK error"),
-                ),
-            }
-            .with_source(anyhow!("aws sdk error: {error:?}"))
-        })?;
+        builder
+            .customize()
+            .config_override(single_attempt())
+            .send()
+            .await
+            .map_err(|e| create_table_error(e, &db_name, table_name, "register"))?;
 
         let mut builder = Table::builder()
             .identifier(table_ident.clone())
@@ -870,6 +898,16 @@ impl Catalog for GlueCatalog {
 
         let (current_table, current_version_id) =
             self.load_table_with_version_id(&table_ident).await?;
+        // Without the table's VersionId the UpdateTable request could not be
+        // conditional, so the commit fails before writing or sending anything.
+        let Some(version_id) = current_version_id else {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                format!(
+                    "Glue returned no VersionId for table {table_ident}; a conditional update is not possible"
+                ),
+            ));
+        };
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
 
         let staged_table = commit.apply(current_table)?;
@@ -897,15 +935,19 @@ impl Catalog for GlueCatalog {
                 Some(current_metadata_location),
             )?);
 
-        // Add VersionId for optimistic locking
-        if let Some(version_id) = current_version_id {
-            builder = builder.version_id(version_id);
-        }
+        // VersionId for optimistic locking
+        builder = builder.version_id(version_id);
 
         let builder = with_catalog_id!(builder, self.properties);
-        let _ = builder.send().await.map_err(|e| {
-            let error = e.into_service_error();
-            match error {
+        let _ =
+            builder
+                .customize()
+                .config_override(single_attempt())
+                .send()
+                .await
+                .map_err(|e| {
+                    let error = e.into_service_error();
+                    match error {
                 UpdateTableError::EntityNotFoundException(_) => Error::new(
                     ErrorKind::TableNotFound,
                     format!("Table {table_ident} is not found"),
@@ -921,7 +963,7 @@ impl Catalog for GlueCatalog {
                 ),
             }
             .with_source(anyhow!("aws sdk error: {error:?}"))
-        })?;
+                })?;
 
         Ok(staged_table)
     }
@@ -931,7 +973,225 @@ impl Catalog for GlueCatalog {
 mod tests {
     use std::sync::Mutex;
 
+    use iceberg::io::MemoryStorageFactory;
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use mockito::{Mock, Server, ServerGuard};
+
     use super::*;
+
+    const GLUE_JSON: &str = "application/x-amz-json-1.1";
+
+    /// A Glue catalog that sends its requests to `server` and keeps files in
+    /// memory.
+    async fn glue_catalog_on(server: &ServerGuard) -> GlueCatalog {
+        GlueCatalogBuilder::default()
+            .with_storage_factory(Arc::new(MemoryStorageFactory))
+            .load(
+                "glue",
+                HashMap::from([
+                    (GLUE_CATALOG_PROP_URI.to_string(), server.url()),
+                    (
+                        GLUE_CATALOG_PROP_WAREHOUSE.to_string(),
+                        "memory:///warehouse".to_string(),
+                    ),
+                    (AWS_REGION_NAME.to_string(), "us-east-1".to_string()),
+                    (AWS_ACCESS_KEY_ID.to_string(), "key".to_string()),
+                    (AWS_SECRET_ACCESS_KEY.to_string(), "secret".to_string()),
+                ]),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn glue_mock(server: &mut ServerGuard, operation: &str) -> Mock {
+        server
+            .mock("POST", "/")
+            .match_header("x-amz-target", format!("AWSGlue.{operation}").as_str())
+    }
+
+    fn table_creation(name: &str) -> TableCreation {
+        TableCreation::builder()
+            .name(name.to_string())
+            .location(format!("memory:///warehouse/db/{name}"))
+            .schema(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+    }
+
+    /// Writes a metadata file for `db.t` and mocks Glue's `GetTable` to
+    /// return it, with `version_id` as the table's `VersionId`.
+    async fn mock_get_table(
+        server: &mut ServerGuard,
+        catalog: &GlueCatalog,
+        version_id: Option<&str>,
+    ) -> Mock {
+        let metadata = TableMetadataBuilder::from_table_creation(table_creation("t"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let location = MetadataLocation::try_new_with_metadata(&metadata).unwrap();
+        metadata
+            .write_to(&catalog.file_io(), &location)
+            .await
+            .unwrap();
+
+        let mut table = serde_json::json!({
+            "Name": "t",
+            "DatabaseName": "db",
+            "Parameters": {
+                "metadata_location": location.to_string(),
+                "table_type": "ICEBERG",
+            },
+        });
+        if let Some(version_id) = version_id {
+            table["VersionId"] = serde_json::Value::from(version_id);
+        }
+        // Answered for every load: the caller's own and the one in `update_table`.
+        glue_mock(server, "GetTable")
+            .with_status(200)
+            .with_header("content-type", GLUE_JSON)
+            .with_body(serde_json::json!({ "Table": table }).to_string())
+            .expect_at_least(1)
+            .create_async()
+            .await
+    }
+
+    /// Loads `db.t` and commits one property change to it as a single attempt.
+    async fn commit_property_change(catalog: &GlueCatalog) -> Result<Table> {
+        let table = catalog
+            .load_table(&TableIdent::from_strs(["db", "t"]).unwrap())
+            .await?;
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set("k".to_string(), "v".to_string())
+            .apply(tx)?
+            .prepare()
+            .await?
+            .commit(catalog)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_update_table_without_version_id_fails_before_update_table() {
+        let mut server = Server::new_async().await;
+        let catalog = glue_catalog_on(&server).await;
+        let get_table = mock_get_table(&mut server, &catalog, None).await;
+        let update_table = glue_mock(&mut server, "UpdateTable")
+            .with_status(200)
+            .with_header("content-type", GLUE_JSON)
+            .with_body("{}")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let err = commit_property_change(&catalog).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        get_table.assert_async().await;
+        update_table.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_update_table_is_sent_once_without_sdk_retries() {
+        let mut server = Server::new_async().await;
+        let catalog = glue_catalog_on(&server).await;
+        let _get_table = mock_get_table(&mut server, &catalog, Some("1")).await;
+        let update_table = glue_mock(&mut server, "UpdateTable")
+            .with_status(500)
+            .with_header("content-type", GLUE_JSON)
+            .with_body(r#"{"__type":"InternalServiceException","Message":"boom"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let err = commit_property_change(&catalog).await.unwrap_err();
+
+        assert!(!err.retryable());
+        update_table.assert_async().await;
+    }
+
+    async fn create_answered_by(status: usize, body: &str) -> (Error, Mock, ServerGuard) {
+        let mut server = Server::new_async().await;
+        let catalog = glue_catalog_on(&server).await;
+        let create_table = glue_mock(&mut server, "CreateTable")
+            .with_status(status)
+            .with_header("content-type", GLUE_JSON)
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let err = catalog
+            .create_table(&NamespaceIdent::new("db".to_string()), table_creation("t"))
+            .await
+            .unwrap_err();
+        (err, create_table, server)
+    }
+
+    #[tokio::test]
+    async fn test_create_table_already_exists_is_table_already_exists() {
+        let (err, create_table, _server) = create_answered_by(
+            400,
+            r#"{"__type":"AlreadyExistsException","Message":"Table already exists."}"#,
+        )
+        .await;
+
+        assert_eq!(err.kind(), ErrorKind::TableAlreadyExists);
+        create_table.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_create_table_is_sent_once_without_sdk_retries() {
+        let (err, create_table, _server) = create_answered_by(
+            500,
+            r#"{"__type":"InternalServiceException","Message":"boom"}"#,
+        )
+        .await;
+
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        create_table.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_register_table_is_sent_once_without_sdk_retries() {
+        let mut server = Server::new_async().await;
+        let catalog = glue_catalog_on(&server).await;
+        let metadata = TableMetadataBuilder::from_table_creation(table_creation("t"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let location = MetadataLocation::try_new_with_metadata(&metadata).unwrap();
+        metadata
+            .write_to(&catalog.file_io(), &location)
+            .await
+            .unwrap();
+        let create_table = glue_mock(&mut server, "CreateTable")
+            .with_status(500)
+            .with_header("content-type", GLUE_JSON)
+            .with_body(r#"{"__type":"InternalServiceException","Message":"boom"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        catalog
+            .register_table(
+                &TableIdent::from_strs(["db", "t"]).unwrap(),
+                location.to_string(),
+            )
+            .await
+            .unwrap_err();
+
+        create_table.assert_async().await;
+    }
 
     #[test]
     fn test_catalog_properties() {
