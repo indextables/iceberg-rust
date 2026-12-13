@@ -18,7 +18,8 @@
 //\! Serialization and deserialization support for Iceberg values
 
 pub(crate) mod _serde {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock, PoisonError};
 
     use serde::de::Visitor;
     use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
@@ -123,13 +124,31 @@ pub(crate) mod _serde {
             let len = self.required.len() + self.optional.len();
             let mut record = serializer.serialize_struct("", len)?;
             for (k, v) in &self.required {
-                record.serialize_field(Box::leak(k.clone().into_boxed_str()), &v)?;
+                record.serialize_field(static_field_name(k), &v)?;
             }
             for (k, v) in &self.optional {
-                record.serialize_field(Box::leak(k.clone().into_boxed_str()), &v)?;
+                record.serialize_field(static_field_name(k), &v)?;
             }
             record.end()
         }
+    }
+
+    /// The process's one static copy of a record field name. Serde takes a struct's field names as
+    /// `&'static str`, while a record's names come from its schema at run time: each distinct name
+    /// is leaked once, so serializing many records (one per data file of a manifest) leaks nothing
+    /// more.
+    fn static_field_name(name: &str) -> &'static str {
+        static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+        let mut names = NAMES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(interned) = names.get(name) {
+            return interned;
+        }
+        let interned: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        names.insert(interned);
+        interned
     }
 
     #[derive(Clone, Debug)]
@@ -743,6 +762,191 @@ pub(crate) mod _serde {
                 },
                 RawLiteralEnum::StringMap(_) => Err(invalid_err("string map")),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod record_field_name_tests {
+        use std::fmt;
+
+        use serde::Serialize;
+        use serde::ser::{self, Impossible};
+
+        use super::{RawLiteralEnum, Record};
+
+        #[derive(Debug)]
+        struct Unsupported;
+
+        impl fmt::Display for Unsupported {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("unsupported")
+            }
+        }
+
+        impl std::error::Error for Unsupported {}
+
+        impl ser::Error for Unsupported {
+            fn custom<T: fmt::Display>(_: T) -> Self {
+                Unsupported
+            }
+        }
+
+        /// A serializer of one struct that records the address of each field name it is given.
+        struct FieldNames(Vec<usize>);
+
+        struct Fields<'a>(&'a mut Vec<usize>);
+
+        impl ser::SerializeStruct for Fields<'_> {
+            type Ok = ();
+            type Error = Unsupported;
+
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                _: &T,
+            ) -> Result<(), Unsupported> {
+                self.0.push(key.as_ptr() as usize);
+                Ok(())
+            }
+
+            fn end(self) -> Result<(), Unsupported> {
+                Ok(())
+            }
+        }
+
+        macro_rules! unsupported {
+            ($($name:ident($($ty:ty),*)),* $(,)?) => {
+                $(fn $name(self, $(_: $ty),*) -> Result<(), Unsupported> {
+                    Err(Unsupported)
+                })*
+            };
+        }
+
+        impl<'a> ser::Serializer for &'a mut FieldNames {
+            type Ok = ();
+            type Error = Unsupported;
+            type SerializeSeq = Impossible<(), Unsupported>;
+            type SerializeTuple = Impossible<(), Unsupported>;
+            type SerializeTupleStruct = Impossible<(), Unsupported>;
+            type SerializeTupleVariant = Impossible<(), Unsupported>;
+            type SerializeMap = Impossible<(), Unsupported>;
+            type SerializeStruct = Fields<'a>;
+            type SerializeStructVariant = Impossible<(), Unsupported>;
+
+            unsupported!(
+                serialize_bool(bool),
+                serialize_i8(i8),
+                serialize_i16(i16),
+                serialize_i32(i32),
+                serialize_i64(i64),
+                serialize_u8(u8),
+                serialize_u16(u16),
+                serialize_u32(u32),
+                serialize_u64(u64),
+                serialize_f32(f32),
+                serialize_f64(f64),
+                serialize_char(char),
+                serialize_str(&str),
+                serialize_bytes(&[u8]),
+                serialize_none(),
+                serialize_unit(),
+                serialize_unit_struct(&'static str),
+                serialize_unit_variant(&'static str, u32, &'static str),
+            );
+
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_tuple_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleStruct, Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleVariant, Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Unsupported> {
+                Err(Unsupported)
+            }
+
+            fn serialize_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Fields<'a>, Unsupported> {
+                Ok(Fields(&mut self.0))
+            }
+
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, Unsupported> {
+                Err(Unsupported)
+            }
+        }
+
+        fn field_name_addresses(record: &Record) -> Vec<usize> {
+            let mut names = FieldNames(Vec::new());
+            record.serialize(&mut names).expect("a record serializes");
+            names.0
+        }
+
+        /// Serde takes a struct's field names as `&'static str`, so a record's names, which come
+        /// from its schema at run time, must live for the process: each distinct name is made
+        /// static once, and serializing records again (one per data file of a manifest) reuses it.
+        #[test]
+        fn a_record_field_name_is_made_static_once_however_often_records_are_serialized() {
+            let record = Record {
+                required: vec![("region".to_string(), RawLiteralEnum::Null)],
+                optional: vec![("day".to_string(), None)],
+            };
+            let first = field_name_addresses(&record);
+            let second = field_name_addresses(&record.clone());
+            assert_eq!(first.len(), 2);
+            assert_eq!(
+                first, second,
+                "serializing the record again made new static copies of its field names"
+            );
         }
     }
 }
