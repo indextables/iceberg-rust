@@ -433,14 +433,20 @@ pub(crate) async fn write_snapshot_commit(
         })
         .unwrap_or_default();
 
+    // The new main reference keeps the branch's retention settings; only a
+    // missing (or non-branch) main reference gets the defaults.
+    let retention = match metadata.refs.get(MAIN_BRANCH) {
+        Some(reference @ SnapshotReference {
+            retention: SnapshotRetention::Branch { .. },
+            ..
+        }) => reference.retention.clone(),
+        _ => SnapshotRetention::branch(None, None, None),
+    };
     updates.extend([
         TableUpdate::AddSnapshot { snapshot },
         TableUpdate::SetSnapshotRef {
             ref_name: MAIN_BRANCH.to_string(),
-            reference: SnapshotReference::new(
-                snapshot_id,
-                SnapshotRetention::branch(None, None, None),
-            ),
+            reference: SnapshotReference::new(snapshot_id, retention),
         },
     ]);
 
@@ -527,6 +533,49 @@ mod tests {
             .unwrap()
             .metadata;
         table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    #[tokio::test]
+    async fn test_new_main_reference_keeps_the_branch_retention() {
+        let table = make_v2_minimal_table();
+        let appended = append_to(&table, vec![data_file(&table, "test/a.parquet", 1)]).await;
+        let current = appended.metadata().current_snapshot_id().unwrap();
+        let retention = SnapshotRetention::branch(Some(5), Some(1000), Some(2000));
+        let metadata = appended
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_ref(
+                MAIN_BRANCH,
+                SnapshotReference::new(current, retention.clone()),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let base = appended.with_metadata(Arc::new(metadata));
+
+        let mut producer = SimpleSnapshotProducer::new(AppendIntent {
+            commit_uuid: None,
+            snapshot_properties: HashMap::new(),
+            data_files: vec![data_file(&table, "test/b.parquet", 1)],
+        });
+        let reference = producer
+            .apply(&base)
+            .await
+            .unwrap()
+            .take_updates()
+            .into_iter()
+            .find_map(|u| match u {
+                TableUpdate::SetSnapshotRef { ref_name, reference } if ref_name == MAIN_BRANCH => {
+                    Some(reference)
+                }
+                _ => None,
+            })
+            .expect("append should set the main reference");
+
+        assert_ne!(reference.snapshot_id, current);
+        assert_eq!(reference.retention, retention);
     }
 
     #[tokio::test]
