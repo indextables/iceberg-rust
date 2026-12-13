@@ -27,6 +27,7 @@ use serde::de::DeserializeOwned;
 use crate::RestCatalogConfig;
 use crate::auth::AuthSession;
 use crate::request::HttpRequest;
+use crate::types::ErrorResponse;
 use crate::response::{HttpResponse, ResponseInspector};
 
 /// The catalog's HTTP client, handed to an [`AuthManager`] so its own
@@ -276,10 +277,30 @@ pub(crate) fn deserialize_unexpected_catalog_error(
     response: HttpResponse,
     disable_header_redaction: bool,
 ) -> Error {
-    let err = Error::new(
-        ErrorKind::Unexpected,
+    unexpected_catalog_error(
+        response,
+        disable_header_redaction,
         "Received response with unexpected status code",
     )
+}
+
+/// Whether a 409 response carries the REST error response with code 409, the
+/// only form in which the catalog itself states the conflict. A 409 in any
+/// other form (an empty or HTML body from a proxy, or a JSON error stating
+/// another code) does not say whether the request took effect.
+pub(crate) fn is_catalog_conflict(response: &HttpResponse) -> bool {
+    serde_json::from_slice::<ErrorResponse>(response.body())
+        .is_ok_and(|error_response| error_response.code() == 409)
+}
+
+/// An `Unexpected` error with `message`, carrying the response's status,
+/// headers and body as context.
+pub(crate) fn unexpected_catalog_error(
+    response: HttpResponse,
+    disable_header_redaction: bool,
+    message: &str,
+) -> Error {
+    let err = Error::new(ErrorKind::Unexpected, message.to_string())
     .with_context("status", response.status().to_string())
     .with_context(
         "headers",

@@ -43,6 +43,13 @@ pub struct ErrorResponse {
     error: ErrorModel,
 }
 
+impl ErrorResponse {
+    /// The HTTP response code the error payload states.
+    pub(crate) fn code(&self) -> u16 {
+        self.error.code
+    }
+}
+
 impl From<ErrorResponse> for Error {
     fn from(resp: ErrorResponse) -> Error {
         resp.error.into()

@@ -49,6 +49,7 @@ use crate::auth::{
 };
 use crate::client::{
     HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
+    is_catalog_conflict, unexpected_catalog_error,
 };
 use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS};
 use crate::request::HttpRequest;
@@ -1696,12 +1697,19 @@ impl SessionCatalog for RestSessionCatalog {
                     "Tried to update a table that does not exist",
                 ));
             }
-            StatusCode::CONFLICT => {
+            StatusCode::CONFLICT if is_catalog_conflict(&http_response) => {
                 return Err(Error::new(
                     ErrorKind::CatalogCommitConflicts,
                     "CatalogCommitConflicts, one or more requirements failed. The client may retry.",
                 )
                 .with_retryable(true));
+            }
+            StatusCode::CONFLICT => {
+                return Err(unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                    "A 409 response without the catalog's error response; the commit state is unknown.",
+                ));
             }
             StatusCode::INTERNAL_SERVER_ERROR => {
                 return Err(Error::new(
@@ -5535,6 +5543,91 @@ mod tests {
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;
         load_table_mock.assert_async().await;
+    }
+
+    /// Answers one commit with a 409 carrying `body`, sent as a single
+    /// attempt (no load, no retry), and returns the commit's error.
+    async fn commit_answered_by_409(body: &str) -> Error {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let update_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(409)
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogConfig::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        );
+        let table = {
+            let file = File::open(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "create_table_response.json"
+            ))
+            .unwrap();
+            let resp =
+                serde_json::from_reader::<_, LoadTableResult>(BufReader::new(file)).unwrap();
+            Table::builder()
+                .metadata(resp.metadata)
+                .metadata_location(resp.metadata_location.unwrap())
+                .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+                .file_io(FileIO::new_with_fs())
+                .runtime(test_runtime())
+                .build()
+                .unwrap()
+        };
+
+        let tx = Transaction::new(&table);
+        let err = tx
+            .update_table_properties()
+            .set("k".to_string(), "v".to_string())
+            .apply(tx)
+            .unwrap()
+            .prepare()
+            .await
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+
+        config_mock.assert_async().await;
+        update_table_mock.assert_async().await;
+        err
+    }
+
+    #[tokio::test]
+    async fn test_update_table_409_with_error_response_is_a_retryable_conflict() {
+        let err = commit_answered_by_409(
+            r#"{"error": {"message": "Requirement failed: branch main has changed", "type": "CommitFailedException", "code": 409}}"#,
+        )
+        .await;
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(err.retryable());
+    }
+
+    #[tokio::test]
+    async fn test_update_table_409_without_error_response_leaves_the_commit_state_unknown() {
+        for body in [
+            "",
+            "<html><body>409 Conflict</body></html>",
+            r#"{"error": {"message": "proxy conflict", "type": "ProxyError", "code": 502}}"#,
+        ] {
+            let err = commit_answered_by_409(body).await;
+            assert_eq!(err.kind(), ErrorKind::Unexpected, "body {body:?}");
+            assert!(!err.retryable(), "body {body:?}");
+            assert!(
+                err.message().contains("commit state is unknown"),
+                "body {body:?}: {err}"
+            );
+        }
     }
 
     #[tokio::test]
