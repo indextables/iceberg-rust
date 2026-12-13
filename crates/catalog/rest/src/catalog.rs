@@ -1357,10 +1357,17 @@ impl SessionCatalog for RestSessionCatalog {
                     "Tried to create a table under a namespace that does not exist",
                 ));
             }
-            StatusCode::CONFLICT => {
+            StatusCode::CONFLICT if is_catalog_conflict(&http_response) => {
                 return Err(Error::new(
                     ErrorKind::TableAlreadyExists,
                     "The table already exists",
+                ));
+            }
+            StatusCode::CONFLICT => {
+                return Err(unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                    "A 409 response without the catalog's error response; the table may exist.",
                 ));
             }
             _ => {
@@ -5625,6 +5632,71 @@ mod tests {
             assert!(!err.retryable(), "body {body:?}");
             assert!(
                 err.message().contains("commit state is unknown"),
+                "body {body:?}: {err}"
+            );
+        }
+    }
+
+    /// Answers one table creation with a 409 carrying `body` and returns the
+    /// creation's error.
+    async fn create_answered_by_409(body: &str) -> Error {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let create_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .with_status(409)
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let table_creation = TableCreation::builder()
+            .name("test1".to_string())
+            .schema(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+        let err = catalog
+            .create_table(
+                &SessionContext::empty(),
+                &NamespaceIdent::from_strs(["ns1"]).unwrap(),
+                table_creation,
+            )
+            .await
+            .unwrap_err();
+
+        config_mock.assert_async().await;
+        create_table_mock.assert_async().await;
+        err
+    }
+
+    #[tokio::test]
+    async fn test_create_table_409_with_error_response_means_the_table_exists() {
+        let err = create_answered_by_409(
+            r#"{"error": {"message": "Table already exists: ns1.test1", "type": "AlreadyExistsException", "code": 409}}"#,
+        )
+        .await;
+        assert_eq!(err.kind(), ErrorKind::TableAlreadyExists);
+    }
+
+    #[tokio::test]
+    async fn test_create_table_409_without_error_response_leaves_the_table_state_unknown() {
+        for body in [
+            "",
+            "<html><body>409 Conflict</body></html>",
+            r#"{"error": {"message": "proxy conflict", "type": "ProxyError", "code": 502}}"#,
+        ] {
+            let err = create_answered_by_409(body).await;
+            assert_eq!(err.kind(), ErrorKind::Unexpected, "body {body:?}");
+            assert!(!err.retryable(), "body {body:?}");
+            assert!(
+                err.message().contains("may exist"),
                 "body {body:?}: {err}"
             );
         }
