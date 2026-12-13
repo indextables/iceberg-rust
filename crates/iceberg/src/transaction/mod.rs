@@ -47,6 +47,17 @@
 //!     .await
 //!     .unwrap();
 //! ```
+//!
+//! `commit` reloads the table and retries on a retryable error, as the table's
+//! `commit.retry.*` properties allow. A caller that drives its own attempts can
+//! instead [`Transaction::prepare`] the transaction on the table it was built on
+//! and send the result once with [`PreparedCommit::commit`]:
+//!
+//! ```ignore
+//! let prepared = tx.prepare().await?; // writes manifests, no catalog request
+//! let staged = prepared.staged_table().metadata(); // inspect before sending
+//! let table = prepared.commit(&some_catalog_impl).await?; // one `update_table`
+//! ```
 
 /// The `ApplyTransactionAction` trait provides an `apply` method
 /// that allows users to apply a transaction action to a `Transaction`.
@@ -205,6 +216,38 @@ impl Transaction {
         .1
     }
 
+    /// Prepares the transaction as a single commit attempt, without sending it.
+    ///
+    /// Applies the transaction's actions to the table the transaction was built on,
+    /// with no reload, writing any files they produce (such as manifests and a
+    /// manifest list) through that table's `FileIO`. Makes no catalog request. The
+    /// returned [`PreparedCommit`] holds the staged table, which the caller can read
+    /// before sending, and the [`TableCommit`] that [`PreparedCommit::commit`] sends.
+    ///
+    /// Unlike [`Transaction::commit`], nothing is retried: an error from `prepare`
+    /// means no catalog request was made, and the caller decides whether to load
+    /// the table again and prepare a new transaction.
+    ///
+    /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
+    /// (`Table::readonly()`), even when the transaction has no actions.
+    pub async fn prepare(mut self) -> Result<PreparedCommit> {
+        if self.table.readonly() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Cannot modify a read-only table",
+            )
+            .with_context("table", self.table.identifier().to_string()));
+        }
+
+        let has_actions = !self.actions.is_empty();
+        let (staged_table, table_commit) = self.apply_actions().await?;
+        Ok(PreparedCommit {
+            staged_table,
+            table_commit,
+            has_actions,
+        })
+    }
+
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
         Ok(ExponentialBuilder::new()
             .with_min_delay(Duration::from_millis(props.commit_min_retry_wait_ms()?))
@@ -228,6 +271,13 @@ impl Transaction {
             self.table = refreshed.clone();
         }
 
+        let (_, table_commit) = self.apply_actions().await?;
+        catalog.update_table(table_commit).await
+    }
+
+    /// Applies every action to `self.table`, returning the staged table and the
+    /// table commit that carries the actions' updates and requirements.
+    async fn apply_actions(&mut self) -> Result<(Table, TableCommit)> {
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
         let mut existing_requirements: Vec<TableRequirement> = vec![];
@@ -249,7 +299,41 @@ impl Transaction {
             .requirements(existing_requirements)
             .build();
 
-        catalog.update_table(table_commit).await
+        Ok((current_table, table_commit))
+    }
+}
+
+/// A transaction prepared on the table it was built on, ready to be sent once.
+///
+/// Created by [`Transaction::prepare`]. The files the transaction's actions
+/// produce are already written; nothing has been sent to a catalog.
+#[derive(Debug)]
+pub struct PreparedCommit {
+    staged_table: Table,
+    table_commit: TableCommit,
+    has_actions: bool,
+}
+
+impl PreparedCommit {
+    /// The table as the commit would leave it: the base table with the
+    /// transaction's updates applied locally. Its metadata location is the base
+    /// table's; the catalog decides the committed metadata location.
+    pub fn staged_table(&self) -> &Table {
+        &self.staged_table
+    }
+
+    /// Sends the prepared commit with one [`Catalog::update_table`] call, with no
+    /// reload and no retry, and returns the table the catalog answers with.
+    ///
+    /// An error is returned as the catalog returned it; whether the commit was
+    /// applied is for the caller to establish. A transaction with no actions
+    /// makes no request and returns the staged table, as [`Transaction::commit`]
+    /// does.
+    pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
+        if !self.has_actions {
+            return Ok(self.staged_table);
+        }
+        catalog.update_table(self.table_commit).await
     }
 }
 
@@ -702,6 +786,132 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    /// A fast append of one data file on `table`, with a snapshot property.
+    fn fast_append_transaction(table: &Table) -> Transaction {
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/prepared.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let tx = Transaction::new(table);
+        tx.fast_append()
+            .set_snapshot_properties(HashMap::from([(
+                "prepared.key".to_string(),
+                "prepared.value".to_string(),
+            )]))
+            .add_data_files(vec![file])
+            .apply(tx)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_prepare_makes_no_catalog_request_and_stages_the_snapshot() {
+        let table = make_v2_minimal_table();
+
+        // `prepare` takes no catalog, so it cannot load or send; the manifest
+        // list it writes goes through the table's FileIO.
+        let prepared = fast_append_transaction(&table).prepare().await.unwrap();
+
+        let staged = prepared.staged_table();
+        let snapshot = staged.metadata().current_snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("prepared.key")
+                .map(String::as_str),
+            Some("prepared.value")
+        );
+        assert!(
+            table
+                .file_io()
+                .exists(snapshot.manifest_list())
+                .await
+                .unwrap(),
+            "prepare writes the manifest list"
+        );
+        assert_eq!(staged.metadata_location(), table.metadata_location());
+        assert!(table.metadata().current_snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_prepared_commit_sends_once_with_no_reload_or_retry() {
+        // Retries are allowed by the table's properties; the prepared commit
+        // must still send exactly once and never load the table.
+        let table = with_retry_properties(make_v2_minimal_table(), "3");
+        let prepared = fast_append_transaction(&table).prepare().await.unwrap();
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog.expect_load_table().times(0);
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(|_| {
+                Box::pin(async move {
+                    Err(
+                        Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
+                            .with_retryable(true),
+                    )
+                })
+            });
+
+        let err = prepared.commit(&mock_catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+    }
+
+    #[tokio::test]
+    async fn test_prepared_commit_sends_the_staged_updates() {
+        let table = make_v2_minimal_table();
+        let prepared = fast_append_transaction(&table).prepare().await.unwrap();
+        let staged_snapshot_id = prepared
+            .staged_table()
+            .metadata()
+            .current_snapshot_id()
+            .unwrap();
+
+        let base = table.clone();
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog.expect_load_table().times(0);
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(move |commit| {
+                let base = base.clone();
+                Box::pin(async move { commit.apply(base) })
+            });
+
+        let committed = prepared.commit(&mock_catalog).await.unwrap();
+        assert_eq!(
+            committed.metadata().current_snapshot_id(),
+            Some(staged_snapshot_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_readonly_table_fails() {
+        let table = make_v2_minimal_readonly_table().await;
+
+        let err = Transaction::new(&table).prepare().await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    #[tokio::test]
+    async fn test_prepared_empty_transaction_makes_no_request() {
+        let table = make_v2_minimal_table();
+        let catalog = MockCatalog::new();
+
+        let prepared = Transaction::new(&table).prepare().await.unwrap();
+        let result = prepared.commit(&catalog).await.unwrap();
+
+        assert_eq!(result.metadata(), table.metadata());
     }
 
     #[tokio::test]

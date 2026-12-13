@@ -3479,6 +3479,12 @@ pub fn iceberg::transaction::FastAppendAction::set_snapshot_properties(self, sna
 pub fn iceberg::transaction::FastAppendAction::with_check_duplicate(self, v: bool) -> Self
 impl core::clone::Clone for iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::FastAppendAction::clone(&self) -> iceberg::transaction::FastAppendAction
+pub struct iceberg::transaction::PreparedCommit
+impl iceberg::transaction::PreparedCommit
+pub async fn iceberg::transaction::PreparedCommit::commit(self, catalog: &dyn iceberg::Catalog) -> iceberg::Result<iceberg::table::Table>
+pub fn iceberg::transaction::PreparedCommit::staged_table(&self) -> &iceberg::table::Table
+impl core::fmt::Debug for iceberg::transaction::PreparedCommit
+pub fn iceberg::transaction::PreparedCommit::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::transaction::ReplaceSortOrderAction
 impl iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::ReplaceSortOrderAction::asc(self, name: &str, null_order: iceberg::spec::NullOrder) -> Self
@@ -3493,6 +3499,7 @@ pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn icebe
 pub fn iceberg::transaction::Transaction::expire_snapshots(&self) -> iceberg::transaction::ExpireSnapshotsAction
 pub fn iceberg::transaction::Transaction::fast_append(&self) -> iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> Self
+pub async fn iceberg::transaction::Transaction::prepare(self) -> iceberg::Result<iceberg::transaction::PreparedCommit>
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::Transaction::update_schema(&self) -> iceberg::transaction::UpdateSchemaAction
