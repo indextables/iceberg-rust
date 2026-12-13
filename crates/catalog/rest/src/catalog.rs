@@ -5580,8 +5580,7 @@ mod tests {
                 "create_table_response.json"
             ))
             .unwrap();
-            let resp =
-                serde_json::from_reader::<_, LoadTableResult>(BufReader::new(file)).unwrap();
+            let resp = serde_json::from_reader::<_, LoadTableResult>(BufReader::new(file)).unwrap();
             Table::builder()
                 .metadata(resp.metadata)
                 .metadata_location(resp.metadata_location.unwrap())
@@ -5695,10 +5694,7 @@ mod tests {
             let err = create_answered_by_409(body).await;
             assert_eq!(err.kind(), ErrorKind::Unexpected, "body {body:?}");
             assert!(!err.retryable(), "body {body:?}");
-            assert!(
-                err.message().contains("may exist"),
-                "body {body:?}: {err}"
-            );
+            assert!(err.message().contains("may exist"), "body {body:?}: {err}");
         }
     }
 

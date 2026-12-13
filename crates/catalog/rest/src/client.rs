@@ -27,8 +27,8 @@ use serde::de::DeserializeOwned;
 use crate::RestCatalogConfig;
 use crate::auth::AuthSession;
 use crate::request::HttpRequest;
-use crate::types::ErrorResponse;
 use crate::response::{HttpResponse, ResponseInspector};
+use crate::types::ErrorResponse;
 
 /// The catalog's HTTP client, handed to an [`AuthManager`] so its own
 /// requests share the catalog's connection pool and configuration.
@@ -301,11 +301,11 @@ pub(crate) fn unexpected_catalog_error(
     message: &str,
 ) -> Error {
     let err = Error::new(ErrorKind::Unexpected, message.to_string())
-    .with_context("status", response.status().to_string())
-    .with_context(
-        "headers",
-        format_headers_redacted(response.headers(), disable_header_redaction),
-    );
+        .with_context("status", response.status().to_string())
+        .with_context(
+            "headers",
+            format_headers_redacted(response.headers(), disable_header_redaction),
+        );
 
     let bytes = response.body();
     if bytes.is_empty() {

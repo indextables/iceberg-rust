@@ -436,10 +436,12 @@ pub(crate) async fn write_snapshot_commit(
     // The new main reference keeps the branch's retention settings; only a
     // missing (or non-branch) main reference gets the defaults.
     let retention = match metadata.refs.get(MAIN_BRANCH) {
-        Some(reference @ SnapshotReference {
-            retention: SnapshotRetention::Branch { .. },
-            ..
-        }) => reference.retention.clone(),
+        Some(
+            reference @ SnapshotReference {
+                retention: SnapshotRetention::Branch { .. },
+                ..
+            },
+        ) => reference.retention.clone(),
         _ => SnapshotRetention::branch(None, None, None),
     };
     updates.extend([
@@ -567,9 +569,10 @@ mod tests {
             .take_updates()
             .into_iter()
             .find_map(|u| match u {
-                TableUpdate::SetSnapshotRef { ref_name, reference } if ref_name == MAIN_BRANCH => {
-                    Some(reference)
-                }
+                TableUpdate::SetSnapshotRef {
+                    ref_name,
+                    reference,
+                } if ref_name == MAIN_BRANCH => Some(reference),
                 _ => None,
             })
             .expect("append should set the main reference");
