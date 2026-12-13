@@ -85,6 +85,13 @@ impl MetadataLocation {
     /// Parses a file name of the format `<version>-<uuid>.metadata.json`
     /// or with compression: `<version>-<uuid>.gz.metadata.json`.
     /// Parse errors for compression codec result in CompressionCodec::None.
+    ///
+    /// The version is read as iceberg-java's `BaseMetastoreTableOperations.parseVersion`
+    /// reads it: the text before the first `-` of the file name, and `-1` where there is no
+    /// `-` or that text is not a number. A table whose current metadata file has another
+    /// name, such as `v1.metadata.json` of a table registered from a Hadoop table, then
+    /// commits its next metadata file as version `0`, as Java's catalogs commit it. The
+    /// id is the text after that `-` where it is a UUID, and the nil UUID otherwise.
     fn parse_file_name(file_name: &str) -> Result<(i32, Uuid, CompressionCodec)> {
         let stripped = file_name.strip_suffix(".metadata.json").ok_or(Error::new(
             ErrorKind::Unexpected,
@@ -99,16 +106,15 @@ impl MetadataLocation {
             (stripped, CompressionCodec::None)
         };
 
-        let (version, id) = stripped.split_once('-').ok_or(Error::new(
-            ErrorKind::Unexpected,
-            format!("Invalid metadata file name format: {file_name}"),
-        ))?;
+        let (version, id) = match stripped.split_once('-') {
+            Some((version, id)) => match version.parse::<i32>() {
+                Ok(version) => (version, Uuid::parse_str(id).unwrap_or(Uuid::nil())),
+                Err(_) => (-1, Uuid::nil()),
+            },
+            None => (-1, Uuid::nil()),
+        };
 
-        Ok((
-            version.parse::<i32>()?,
-            Uuid::parse_str(id)?,
-            compression_codec,
-        ))
+        Ok((version, id, compression_codec))
     }
 }
 
@@ -241,20 +247,55 @@ mod test {
                     compression_codec: CompressionCodec::gzip_default(),
                 }),
             ),
-            // Negative version
+            // A name starting with `-`: no version, read as -1 (iceberg-java's parseVersion)
             (
                 "/metadata/-123-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json",
-                Err("".to_string()),
+                Ok(MetadataLocation {
+                    location: "/metadata".to_string(),
+                    version: -1,
+                    id: Uuid::nil(),
+                    compression_codec: CompressionCodec::None,
+                }),
             ),
-            // Invalid uuid
+            // Invalid uuid: the version is read, the id is nil
             (
                 "/metadata/1234567-no-valid-id.metadata.json",
-                Err("".to_string()),
+                Ok(MetadataLocation {
+                    location: "/metadata".to_string(),
+                    version: 1234567,
+                    id: Uuid::nil(),
+                    compression_codec: CompressionCodec::None,
+                }),
             ),
-            // Non-numeric version
+            // Non-numeric version: -1
             (
                 "/metadata/noversion-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json",
-                Err("".to_string()),
+                Ok(MetadataLocation {
+                    location: "/metadata".to_string(),
+                    version: -1,
+                    id: Uuid::nil(),
+                    compression_codec: CompressionCodec::None,
+                }),
+            ),
+            // A Hadoop table's name, with no `-`: -1
+            (
+                "s3://bucket/t/metadata/v1.metadata.json",
+                Ok(MetadataLocation {
+                    location: "s3://bucket/t/metadata".to_string(),
+                    version: -1,
+                    id: Uuid::nil(),
+                    compression_codec: CompressionCodec::None,
+                }),
+            ),
+            // and its gzip form
+            (
+                "/t/metadata/v3.gz.metadata.json",
+                Ok(MetadataLocation {
+                    location: "/t/metadata".to_string(),
+                    version: -1,
+                    id: Uuid::nil(),
+                    compression_codec: CompressionCodec::gzip_default(),
+                }),
             ),
             // Metadata dir does not need to be named "metadata" (e.g. a `write.metadata.path` location)
             (
@@ -286,6 +327,18 @@ mod test {
                 Err(_) => assert!(expected.is_err()),
             }
         }
+    }
+
+    #[test]
+    fn test_next_version_of_a_name_without_a_version_is_zero() {
+        let current = MetadataLocation::from_str("s3://bucket/t/metadata/v1.metadata.json").unwrap();
+        let next = current.with_next_version();
+        assert_eq!(next.version, 0);
+        assert_ne!(next.id, Uuid::nil());
+        assert_eq!(
+            next.to_string(),
+            format!("s3://bucket/t/metadata/00000-{}.metadata.json", next.id)
+        );
     }
 
     #[test]
