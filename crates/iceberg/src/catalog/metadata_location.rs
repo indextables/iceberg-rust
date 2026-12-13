@@ -331,7 +331,8 @@ mod test {
 
     #[test]
     fn test_next_version_of_a_name_without_a_version_is_zero() {
-        let current = MetadataLocation::from_str("s3://bucket/t/metadata/v1.metadata.json").unwrap();
+        let current =
+            MetadataLocation::from_str("s3://bucket/t/metadata/v1.metadata.json").unwrap();
         let next = current.with_next_version();
         assert_eq!(next.version, 0);
         assert_ne!(next.id, Uuid::nil());
