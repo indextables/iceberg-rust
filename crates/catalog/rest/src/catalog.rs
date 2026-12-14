@@ -40,7 +40,7 @@ use itertools::Itertools;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, {self},
 };
-use reqwest::{Client, Method, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, Method, StatusCode, Url};
 use tokio::sync::OnceCell;
 use typed_builder::TypedBuilder;
 
@@ -48,8 +48,8 @@ use crate::auth::{
     AUTH_TYPE_NONE, AUTH_TYPE_OAUTH2, AuthManager, AuthSession, NoopAuthManager, OAuth2Manager,
 };
 use crate::client::{
-    HttpClient, client_without_mutation_redirects, deserialize_catalog_response,
-    deserialize_unexpected_catalog_error, is_catalog_conflict, unexpected_catalog_error,
+    HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
+    is_catalog_conflict, unexpected_catalog_error, without_mutation_redirects,
 };
 use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS};
 use crate::request::{HttpRequest, RequestDispatchObserver, RequestKind};
@@ -163,6 +163,12 @@ impl RestCatalogBuilder {
     /// Configures the catalog with a custom HTTP client.
     pub fn with_client(mut self, client: Client) -> Self {
         self.inner = self.inner.with_client(client);
+        self
+    }
+
+    /// Configures the default HTTP client; see [`RestSessionCatalogBuilder::with_client_builder`].
+    pub fn with_client_builder(mut self, builder: ClientBuilder) -> Self {
+        self.inner = self.inner.with_client_builder(builder);
         self
     }
 
@@ -355,13 +361,22 @@ impl RestCatalogConfig {
     /// and catalog requests keep sharing one connection pool.
     pub(crate) fn client(&self) -> Client {
         self.client.clone().unwrap_or_else(|| {
-            let build_client = if self.stop_mutation_redirects {
-                client_without_mutation_redirects
-            } else {
-                Client::default
-            };
-            self.default_client.get_or_init(build_client).clone()
+            self.default_client
+                .get_or_init(|| {
+                    self.configure_client(Client::builder())
+                        .build()
+                        .expect("failed to initialize default HTTP client")
+                })
+                .clone()
         })
+    }
+
+    fn configure_client(&self, builder: ClientBuilder) -> ClientBuilder {
+        if self.stop_mutation_redirects {
+            without_mutation_redirects(builder)
+        } else {
+            builder
+        }
     }
 
     /// Get the token from the config.
@@ -1822,6 +1837,7 @@ impl SessionCatalog for RestSessionCatalog {
 #[derive(Debug)]
 pub struct RestSessionCatalogBuilder {
     config: RestCatalogConfig,
+    client_builder: Option<ClientBuilder>,
     auth_manager: Option<Box<dyn AuthManager>>,
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
@@ -1842,6 +1858,7 @@ impl Default for RestSessionCatalogBuilder {
                 stop_mutation_redirects: false,
                 default_client: Arc::new(OnceLock::new()),
             },
+            client_builder: None,
             auth_manager: None,
             storage_factory: None,
             kms_client_factory: None,
@@ -1869,6 +1886,16 @@ impl RestSessionCatalogBuilder {
     /// Configures the catalog with a custom HTTP client.
     pub fn with_client(mut self, client: Client) -> Self {
         self.config.client = Some(client);
+        self
+    }
+
+    /// Configures the default HTTP client shared by all catalog and authentication requests.
+    ///
+    /// `load` builds this client and reports invalid builder settings. When
+    /// [`Self::without_mutation_redirects`] is set, the catalog sets its redirect policy
+    /// on the builder. This option is mutually exclusive with [`Self::with_client`].
+    pub fn with_client_builder(mut self, builder: ClientBuilder) -> Self {
+        self.client_builder = Some(builder);
         self
     }
 
@@ -2010,12 +2037,24 @@ impl RestSessionCatalogBuilder {
                     ErrorKind::DataInvalid,
                     "Catalog uri is required",
                 ))
+            } else if self.client_builder.is_some() && self.config.client.is_some() {
+                Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "Supply either a client or a client builder",
+                ))
             } else if self.config.stop_mutation_redirects && self.config.client.is_some() {
                 Err(Error::new(
                     ErrorKind::DataInvalid,
                     "Disabling mutation redirects requires the default HTTP client",
                 ))
             } else {
+                if let Some(builder) = self.client_builder {
+                    let client = self.config.configure_client(builder).build().map_err(|e| {
+                        Error::new(ErrorKind::DataInvalid, "Invalid HTTP client configuration")
+                            .with_source(e)
+                    })?;
+                    self.config.default_client = Arc::new(OnceLock::from(client));
+                }
                 let runtime = self.runtime.unwrap_or_else(Runtime::current);
                 let kms_client = match self.kms_client_factory {
                     Some(factory) => Some(factory.create_kms_client(&self.config.props).await?),
@@ -5883,6 +5922,106 @@ mod tests {
 
         config_mock.assert_async().await;
         register_table_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn default_client_builder_keeps_catalog_redirect_policy() {
+        let mut server = Server::new_async().await;
+        let customization = HeaderName::from_static("x-client-builder-test");
+        let headers =
+            HeaderMap::from_iter([(customization.clone(), HeaderValue::from_static("enabled"))]);
+        let config = server
+            .mock("GET", "/v1/config")
+            .match_header(customization.as_str(), "enabled")
+            .with_status(200)
+            .with_body(r#"{"defaults":{},"overrides":{}}"#)
+            .create_async()
+            .await;
+        let read = server
+            .mock("GET", "/v1/namespaces")
+            .match_header(customization.as_str(), "enabled")
+            .with_status(307)
+            .with_header("Location", "/redirected")
+            .create_async()
+            .await;
+        let read_target = server
+            .mock("GET", "/redirected")
+            .match_header(customization.as_str(), "enabled")
+            .with_status(200)
+            .with_body(r#"{"namespaces":[["ns1"]]}"#)
+            .create_async()
+            .await;
+        let create = server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .match_header(customization.as_str(), "enabled")
+            .match_body(Matcher::PartialJson(json!({"name": "test1"})))
+            .with_status(307)
+            .with_header("Location", "/redirected")
+            .create_async()
+            .await;
+        let create_target = server
+            .mock("POST", "/redirected")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let catalog = RestCatalogBuilder::default()
+            .with_client_builder(Client::builder().no_proxy().default_headers(headers))
+            .without_mutation_redirects()
+            .load(
+                "test",
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.url())]),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::from_strs(["ns1"]).unwrap();
+        assert_eq!(catalog.list_namespaces(None).await.unwrap(), vec![
+            namespace.clone()
+        ]);
+        let creation = TableCreation::builder()
+            .name("test1".to_string())
+            .schema(Schema::builder().build().unwrap())
+            .build();
+        let error = catalog
+            .create_table(&namespace, creation)
+            .await
+            .unwrap_err();
+        let redirect = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<crate::MutationRedirect>())
+            .expect("typed mutation redirect");
+        assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(redirect.location(), Some("/redirected"));
+
+        config.assert_async().await;
+        read.assert_async().await;
+        read_target.assert_async().await;
+        create.assert_async().await;
+        create_target.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn default_client_builder_reports_bad_configuration() {
+        let props = HashMap::from([(
+            REST_CATALOG_PROP_URI.to_string(),
+            "http://localhost:8080".to_string(),
+        )]);
+        let error = RestSessionCatalogBuilder::default()
+            .with_client_builder(Client::builder().user_agent("\n"))
+            .load("test", props.clone())
+            .await
+            .err()
+            .expect("invalid HTTP client configuration");
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        assert!(std::error::Error::source(&error).is_some());
+
+        let error = RestSessionCatalogBuilder::default()
+            .with_client_builder(Client::builder())
+            .with_client(Client::new())
+            .load("test", props)
+            .await
+            .err()
+            .expect("the catalog takes one HTTP client configuration");
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
     }
 
     #[tokio::test]

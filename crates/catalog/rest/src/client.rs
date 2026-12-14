@@ -22,7 +22,9 @@ use std::sync::Arc;
 use iceberg::{Error, ErrorKind, Result};
 use reqwest::header::{HeaderMap, LOCATION};
 use reqwest::redirect::Policy;
-use reqwest::{Client, IntoUrl, Method, Request, RequestBuilder, StatusCode as HttpStatus};
+use reqwest::{
+    Client, ClientBuilder, IntoUrl, Method, Request, RequestBuilder, StatusCode as HttpStatus,
+};
 use serde::de::DeserializeOwned;
 
 use crate::RestCatalogConfig;
@@ -35,18 +37,15 @@ tokio::task_local! {
     static STOP_MUTATION_REDIRECTS: ();
 }
 
-pub(crate) fn client_without_mutation_redirects() -> Client {
+pub(crate) fn without_mutation_redirects(builder: ClientBuilder) -> ClientBuilder {
     let default = Policy::default();
-    Client::builder()
-        .redirect(Policy::custom(move |attempt| {
-            if STOP_MUTATION_REDIRECTS.try_with(|()| ()).is_ok() {
-                attempt.stop()
-            } else {
-                default.redirect(attempt)
-            }
-        }))
-        .build()
-        .expect("failed to initialize default HTTP client")
+    builder.redirect(Policy::custom(move |attempt| {
+        if STOP_MUTATION_REDIRECTS.try_with(|()| ()).is_ok() {
+            attempt.stop()
+        } else {
+            default.redirect(attempt)
+        }
+    }))
 }
 
 /// The response to a mutation whose redirect was stopped.

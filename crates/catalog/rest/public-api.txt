@@ -329,6 +329,7 @@ pub struct iceberg_catalog_rest::RestCatalogBuilder
 impl iceberg_catalog_rest::RestCatalogBuilder
 pub fn iceberg_catalog_rest::RestCatalogBuilder::with_auth_manager<M>(self, auth_manager: M) -> Self where M: iceberg_catalog_rest::AuthManager + 'static
 pub fn iceberg_catalog_rest::RestCatalogBuilder::with_client(self, client: reqwest::async_impl::client::Client) -> Self
+pub fn iceberg_catalog_rest::RestCatalogBuilder::with_client_builder(self, builder: reqwest::async_impl::client::ClientBuilder) -> Self
 pub fn iceberg_catalog_rest::RestCatalogBuilder::with_dispatch_observer(self, observer: alloc::sync::Arc<dyn iceberg_catalog_rest::RequestDispatchObserver>) -> Self
 pub fn iceberg_catalog_rest::RestCatalogBuilder::with_page_size(self, page_size: core::num::nonzero::NonZeroU32) -> Self
 pub fn iceberg_catalog_rest::RestCatalogBuilder::with_response_inspector(self, inspector: alloc::sync::Arc<dyn iceberg_catalog_rest::ResponseInspector>) -> Self
@@ -368,6 +369,7 @@ impl iceberg_catalog_rest::RestSessionCatalogBuilder
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::load(self, name: impl core::convert::Into<alloc::string::String>, props: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> impl core::future::future::Future<Output = iceberg::error::Result<iceberg_catalog_rest::RestSessionCatalog>> + core::marker::Send
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_auth_manager<M>(self, auth_manager: M) -> Self where M: iceberg_catalog_rest::AuthManager + 'static
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_client(self, client: reqwest::async_impl::client::Client) -> Self
+pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_client_builder(self, builder: reqwest::async_impl::client::ClientBuilder) -> Self
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_dispatch_observer(self, observer: alloc::sync::Arc<dyn iceberg_catalog_rest::RequestDispatchObserver>) -> Self
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_kms_client_factory(self, kms_client_factory: alloc::sync::Arc<dyn iceberg::encryption::kms::factory::KmsClientFactory>) -> Self
 pub fn iceberg_catalog_rest::RestSessionCatalogBuilder::with_page_size(self, page_size: core::num::nonzero::NonZeroU32) -> Self
