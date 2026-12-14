@@ -63,6 +63,13 @@ pub struct GlueCatalogBuilder {
     runtime: Option<Runtime>,
 }
 
+impl GlueCatalogBuilder {
+    /// Observe each AWS SDK attempt that reaches the pre-transmit hook.
+    pub fn with_request_observer(self, _observer: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self
+    }
+}
+
 impl CatalogBuilder for GlueCatalogBuilder {
     type C = GlueCatalog;
 
@@ -985,7 +992,11 @@ mod tests {
     /// A Glue catalog that sends its requests to `server` and keeps files in
     /// memory.
     async fn glue_catalog_on(server: &ServerGuard) -> GlueCatalog {
-        GlueCatalogBuilder::default()
+        build_glue_catalog_on(GlueCatalogBuilder::default(), server).await
+    }
+
+    async fn build_glue_catalog_on(builder: GlueCatalogBuilder, server: &ServerGuard) -> GlueCatalog {
+        builder
             .with_storage_factory(Arc::new(MemoryStorageFactory))
             .load(
                 "glue",
@@ -1008,6 +1019,61 @@ mod tests {
         server
             .mock("POST", "/")
             .match_header("x-amz-target", format!("AWSGlue.{operation}").as_str())
+    }
+
+    // @spec CORE-SCM-ICE-015
+    #[tokio::test]
+    async fn test_request_observer_sees_read_retries_and_one_mutation() {
+        const CHILD: &str = "ICEBERG_GLUE_REQUEST_OBSERVER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "catalog::tests::test_request_observer_sees_read_retries_and_one_mutation",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("AWS_MAX_ATTEMPTS", "2")
+                .env("AWS_RETRY_MODE", "standard")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let mut server = Server::new_async().await;
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let builder = GlueCatalogBuilder::default().with_request_observer({
+            let observed = Arc::clone(&observed);
+            move |operation| observed.lock().unwrap().push(operation.to_string())
+        });
+        let catalog = build_glue_catalog_on(builder, &server).await;
+        let read = glue_mock(&mut server, "GetTable")
+            .with_status(500)
+            .with_header("content-type", GLUE_JSON)
+            .with_body(r#"{"__type":"InternalServiceException","Message":"boom"}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let create = glue_mock(&mut server, "CreateTable")
+            .with_status(500)
+            .with_header("content-type", GLUE_JSON)
+            .with_body(r#"{"__type":"InternalServiceException","Message":"boom"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let table = TableIdent::from_strs(["db", "t"]).unwrap();
+        assert!(catalog.load_table(&table).await.is_err());
+        assert!(catalog.create_table(table.namespace(), table_creation("t")).await.is_err());
+        read.assert_async().await;
+        create.assert_async().await;
+        assert_eq!(*observed.lock().unwrap(), ["GetTable", "GetTable", "CreateTable"]);
     }
 
     fn table_creation(name: &str) -> TableCreation {
