@@ -22,9 +22,13 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
+use aws_sdk_glue::config::interceptors::BeforeTransmitInterceptorContextRef;
+use aws_sdk_glue::config::{ConfigBag, Intercept, RuntimeComponents, SharedInterceptor};
+use aws_sdk_glue::error::BoxError;
 use aws_sdk_glue::operation::create_table::CreateTableError;
 use aws_sdk_glue::operation::update_table::UpdateTableError;
 use aws_sdk_glue::types::TableInput;
+use aws_smithy_runtime_api::client::orchestrator::Metadata;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{
     FileIO, FileIOBuilder, S3_ACCESS_KEY_ID, S3_ENDPOINT, S3_REGION, S3_SECRET_ACCESS_KEY,
@@ -61,12 +65,42 @@ pub struct GlueCatalogBuilder {
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     runtime: Option<Runtime>,
+    request_observer: Option<SharedInterceptor>,
 }
 
 impl GlueCatalogBuilder {
-    /// Observe each AWS SDK attempt that reaches the pre-transmit hook.
-    pub fn with_request_observer(self, _observer: impl Fn(&str) + Send + Sync + 'static) -> Self {
+    /// Observe each AWS SDK attempt at `read_before_transmit`, including retries.
+    /// The callback receives the SDK operation name synchronously before transmission.
+    pub fn with_request_observer(mut self, observer: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.request_observer = Some(SharedInterceptor::new(RequestObserver(observer)));
         self
+    }
+}
+
+struct RequestObserver<F>(F);
+
+impl<F> Debug for RequestObserver<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestObserver")
+    }
+}
+
+// @spec CORE-SCM-ICE-015
+impl<F: Fn(&str) + Send + Sync> Intercept for RequestObserver<F> {
+    fn name(&self) -> &'static str {
+        "IcebergGlueRequestObserver"
+    }
+
+    fn read_before_transmit(
+        &self,
+        _context: &BeforeTransmitInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        if let Some(operation) = cfg.load::<Metadata>() {
+            (self.0)(operation.name());
+        }
+        Ok(())
     }
 }
 
@@ -119,6 +153,7 @@ impl CatalogBuilder for GlueCatalogBuilder {
                 self.storage_factory,
                 runtime,
                 kms_client,
+                self.request_observer,
             )
             .await
         }
@@ -201,6 +236,7 @@ impl GlueCatalog {
         storage_factory: Option<Arc<dyn StorageFactory>>,
         runtime: Runtime,
         kms_client: Option<Arc<dyn KeyManagementClient>>,
+        request_observer: Option<SharedInterceptor>,
     ) -> Result<Self> {
         let sdk_config = create_sdk_config(&props, properties.uri.as_ref()).await;
         let mut file_io_props = props;
@@ -233,7 +269,14 @@ impl GlueCatalog {
             file_io_props.insert(S3_ENDPOINT.to_string(), aws_endpoint.to_string());
         }
 
-        let client = aws_sdk_glue::Client::new(&sdk_config);
+        let client = match request_observer {
+            Some(observer) => aws_sdk_glue::Client::from_conf(
+                aws_sdk_glue::config::Builder::from(&sdk_config)
+                    .interceptor(observer)
+                    .build(),
+            ),
+            None => aws_sdk_glue::Client::new(&sdk_config),
+        };
 
         // Use provided factory or default to OpenDalStorageFactory::S3
         let factory = storage_factory.unwrap_or_else(|| {

@@ -2969,6 +2969,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-glue",
+ "aws-smithy-runtime-api",
  "iceberg",
  "iceberg-property-macro",
  "iceberg-storage-opendal",
